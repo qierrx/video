@@ -88,8 +88,88 @@ else:  # Linux (cloud)
 TEMP_DIR.mkdir(exist_ok=True)
 
 PORT = int(_os.environ.get('PORT', 3000))
+
+# ── Cookie / Auth setup ───────────────────────────────────────────────────────
+# Priority:
+#   1. YOUTUBE_COOKIES env variable (Render → Environment → paste cookies text)
+#   2. cookies.txt file in any of several well-known locations
+#   3. Fall back to android/tv_embedded client (no cookies)
+
+import base64 as _b64
+
+def _resolve_cookies_file():
+    """Write cookies to a temp file if needed and return its path, or None."""
+    # Option 1: environment variable (plain text cookies)
+    env_cookies = _os.environ.get('YOUTUBE_COOKIES', '')
+    if env_cookies.strip():
+        p = TEMP_DIR / 'yt_cookies.txt'
+        p.write_text(env_cookies.strip(), encoding='utf-8')
+        print('[OK] cookies: loaded from YOUTUBE_COOKIES env var')
+        return p
+
+    # Option 2: environment variable (base64 encoded)
+    env_b64 = _os.environ.get('YOUTUBE_COOKIES_B64', '')
+    if env_b64.strip():
+        try:
+            decoded = _b64.b64decode(env_b64).decode('utf-8')
+            p = TEMP_DIR / 'yt_cookies.txt'
+            p.write_text(decoded, encoding='utf-8')
+            print('[OK] cookies: loaded from YOUTUBE_COOKIES_B64 env var')
+            return p
+        except Exception as e:
+            print(f'[WARN] cookies: YOUTUBE_COOKIES_B64 decode failed: {e}')
+
+    # Option 3: look for cookies.txt in various locations
+    candidates = [
+        Path(__file__).parent / 'cookies.txt',          # app root (works locally + Render)
+        Path('/etc/secrets/cookies.txt'),                 # Render Docker secret mount
+        Path('/opt/render/project/src/cookies.txt'),     # Render managed service
+        Path('/tmp/cookies.txt'),                         # generic tmp
+    ]
+    for p in candidates:
+        if p.exists() and p.stat().st_size > 100:
+            print(f'[OK] cookies: found at {p}')
+            return p
+
+    print('[WARN] cookies: no cookies file found — using android client only')
+    return None
+
+COOKIES_FILE = _resolve_cookies_file()
+
+
+def _get_auth_args():
+    """Return best available yt-dlp auth args to bypass YouTube bot detection."""
+    base = ['--extractor-args', 'youtube:player_client=android,tv_embedded,web']
+
+    if _os.name == 'nt':
+        # Windows: auto-read cookies from installed browser (no manual work!)
+        for browser in ['chrome', 'edge', 'firefox', 'brave']:
+            browser_path = shutil.which(browser) or shutil.which(browser + '.exe')
+            if not browser_path:
+                known = {
+                    'chrome': [r'C:\Program Files\Google\Chrome\Application\chrome.exe',
+                               r'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe'],
+                    'edge':   [r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe',
+                               r'C:\Program Files\Microsoft\Edge\Application\msedge.exe'],
+                    'firefox':[r'C:\Program Files\Mozilla Firefox\firefox.exe',
+                               r'C:\Program Files (x86)\Mozilla Firefox\firefox.exe'],
+                }
+                for p in known.get(browser, []):
+                    if Path(p).exists():
+                        browser_path = p
+                        break
+            if browser_path:
+                return base + ['--cookies-from-browser', browser]
+
+    # Linux (Render/cloud) OR Windows without browser found:
+    if COOKIES_FILE and COOKIES_FILE.exists():
+        return base + ['--cookies', str(COOKIES_FILE)]
+
+    return base  # android client only, no cookies
+
 progress_store = {}  # sessionId -> list of events
 process_store  = {}  # sessionId -> Popen (for cancel)
+
 
 # ─────────────────────────────────────────────
 # Helpers
@@ -207,8 +287,12 @@ def get_info():
         return jsonify({'error': 'URL gerekli'}), 400
 
     try:
+        cmd = [
+            YTDLP,
+            '--dump-json', '--no-playlist', '--no-warnings',
+        ] + _get_auth_args() + [url]
         result = subprocess.run(
-            [YTDLP, '--dump-json', '--no-playlist', '--no-warnings', url],
+            cmd,
             capture_output=True, text=True, timeout=30, encoding='utf-8', errors='replace'
         )
         if result.returncode != 0:
@@ -293,6 +377,9 @@ def download_stream():
     # Pass ffmpeg location (needed for merging streams)
     if FFMPEG_DIR:
         args += ['--ffmpeg-location', FFMPEG_DIR]
+
+    # Auth: auto picks best method (browser cookies on Win, cookies.txt on Linux)
+    args += _get_auth_args()
 
     # Initialize progress store
     progress_store[session_id] = []
